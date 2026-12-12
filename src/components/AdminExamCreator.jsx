@@ -9,11 +9,14 @@ export default function AdminExamCreator({ theme = 'dark' }) {
   const [examName, setExamName] = useState('');
   const [durationMinutes, setDurationMinutes] = useState(60);
   const [optionsCount, setOptionsCount] = useState(4);
-  const [sections, setSections] = useState([
-    { section_id: 'ENG_' + Date.now(), section_name: 'English Language', no_of_questions: 30, duration_minutes: 20 },
-    { section_id: 'NUM_' + (Date.now() + 1), section_name: 'Numerical Ability', no_of_questions: 35, duration_minutes: 20 },
-    { section_id: 'REA_' + (Date.now() + 2), section_name: 'Reasoning Ability', no_of_questions: 35, duration_minutes: 20 }
-  ]);
+  const [sections, setSections] = useState(() => {
+    const now = Date.now();
+    return [
+      { section_id: 'ENG_' + now, section_name: 'English Language', no_of_questions: 30, duration_minutes: 20 },
+      { section_id: 'NUM_' + (now + 1), section_name: 'Numerical Ability', no_of_questions: 35, duration_minutes: 20 },
+      { section_id: 'REA_' + (now + 2), section_name: 'Reasoning Ability', no_of_questions: 35, duration_minutes: 20 }
+    ];
+  });
 
   // Edit / Existing Blueprint State
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -34,7 +37,9 @@ export default function AdminExamCreator({ theme = 'dark' }) {
       const { data } = await supabase.from('exams').select('*');
       if (data) {
         setExams(data);
-        if (data.length > 0) setSelectedExamId(data[0].exam_id || data[0].id);
+        if (data.length > 0) {
+          setSelectedExamId((prev) => prev || data[0].exam_id || data[0].id);
+        }
       }
     }
     fetchExams();
@@ -44,7 +49,7 @@ export default function AdminExamCreator({ theme = 'dark' }) {
     setSections([
       ...sections, 
       { 
-        section_id: `SEC_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`, 
+        section_id: `SEC_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`, 
         section_name: '', 
         no_of_questions: 30, 
         duration_minutes: 20 
@@ -87,7 +92,7 @@ export default function AdminExamCreator({ theme = 'dark' }) {
       ...editSections,
       {
         exam_id: selectedExamId,
-        section_id: `SEC_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
+        section_id: `SEC_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         section_name: '',
         no_of_questions: 20,
         duration_minutes: 20,
@@ -112,20 +117,22 @@ export default function AdminExamCreator({ theme = 'dark' }) {
       if (examUpdateErr) throw examUpdateErr;
 
       // 2. Replace / Upsert Sections
-      // First delete old sections and re-insert or upsert
-      await supabase.from('exam_sections').delete().eq('exam_id', selectedExamId);
+      const { error: delErr } = await supabase.from('exam_sections').delete().eq('exam_id', selectedExamId);
+      if (delErr) throw delErr;
 
       const sectionsToInsert = editSections.map(sec => ({
         exam_id: selectedExamId,
-        section_id: sec.section_id || `SEC_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
+        section_id: sec.section_id || `SEC_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         section_name: sec.section_name,
         no_of_questions: Number(sec.no_of_questions),
-        duration_minutes: Number(sec.duration_minutes),
+        duration_minutes: Number(sec.duration_minutes || 20),
         maximum_marks: Number(sec.no_of_questions)
       }));
 
-      const { error: secInsertErr } = await supabase.from('exam_sections').insert(sectionsToInsert);
-      if (secInsertErr) throw secInsertErr;
+      if (sectionsToInsert.length > 0) {
+        const { error: secInsertErr } = await supabase.from('exam_sections').insert(sectionsToInsert);
+        if (secInsertErr) throw secInsertErr;
+      }
 
       setSuccessMsg(`✅ Exam blueprint "${editExamName}" updated successfully!`);
       setIsEditModalOpen(false);
@@ -410,7 +417,7 @@ export default function AdminExamCreator({ theme = 'dark' }) {
                       <label className="block text-[10px] uppercase opacity-70">Questions</label>
                       <input
                         type="number"
-                        value={sec.no_of_questions || 20}
+                        value={sec.no_of_questions ?? 20}
                         onChange={(e) => {
                           const updated = [...editSections];
                           updated[idx].no_of_questions = Number(e.target.value);

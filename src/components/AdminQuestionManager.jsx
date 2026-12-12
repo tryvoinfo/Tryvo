@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../supabaseClient';
 
 const cleanText = (text) => {
@@ -14,7 +14,7 @@ const cleanText = (text) => {
 export default function AdminQuestionManager() {
   const [searchQuery, setSearchQuery] = useState('');
   const [questions, setQuestions] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState('');
 
   // Edit Modal State
@@ -29,43 +29,39 @@ export default function AdminQuestionManager() {
     opt2: '',
     opt3: '',
     opt4: '',
+    opt5: '',
     correct_option_number: 1
   });
 
-  const handleSearch = async (e) => {
-    if (e) e.preventDefault();
-    setLoading(true);
-    setMessage('');
-
+  const fetchQuestions = useCallback(async (queryText) => {
     try {
       // 1. Fetch matching questions (using left joins or safe selects)
       let query = supabase.from('questions').select('*, passages(*), subtopics(*)');
-      if (searchQuery.trim() !== '') {
-        query = query.ilike('question_text', `%${searchQuery.trim()}%`);
+      if (queryText.trim() !== '') {
+        query = query.ilike('question_text', `%${queryText.trim()}%`);
       }
       const { data: qData, error: qErr } = await query.limit(50);
       if (qErr) throw qErr;
 
       if (!qData || qData.length === 0) {
         setQuestions([]);
-        setLoading(false);
         return;
       }
 
-// 2. Fetch options for these questions
-    const qIds = qData.map(q => q.question_id || q.id).filter(Boolean);
-    let optData = [];
-    if (qIds.length > 0) {
-      const { data: oData, error: optErr } = await supabase
-        .from('question_options')
-        .select('*')
-        .in('question_id', qIds)
-        .order('option_index', { ascending: true }); // 👈 Add this line here
+      // 2. Fetch options for these questions
+      const qIds = qData.map(q => q.question_id || q.id).filter(Boolean);
+      let optData = [];
+      if (qIds.length > 0) {
+        const { data: oData, error: optErr } = await supabase
+          .from('question_options')
+          .select('*')
+          .in('question_id', qIds)
+          .order('option_index', { ascending: true });
 
-      if (!optErr && oData) {
-        optData = oData;
+        if (!optErr && oData) {
+          optData = oData;
+        }
       }
-    }
 
       // 3. Combine safely with null checks
       const formatted = qData.map(q => {
@@ -90,19 +86,36 @@ export default function AdminQuestionManager() {
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  const handleSearch = async (e) => {
+    if (e) e.preventDefault();
+    setLoading(true);
+    setMessage('');
+    await fetchQuestions(searchQuery);
   };
 
   useEffect(() => {
-    handleSearch();
-  }, []);
+    let active = true;
+    (async () => {
+      if (active) {
+        await fetchQuestions('');
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [fetchQuestions]);
 
   const handleDelete = async (questionId) => {
     if (!window.confirm("Are you sure you want to delete this question and its options?")) return;
 
     setLoading(true);
     try {
-      await supabase.from('question_options').delete().eq('question_id', questionId);
-      await supabase.from('questions').delete().eq('question_id', questionId);
+      const { error: optDelErr } = await supabase.from('question_options').delete().eq('question_id', questionId);
+      if (optDelErr) throw optDelErr;
+      const { error: qDelErr } = await supabase.from('questions').delete().eq('question_id', questionId);
+      if (qDelErr) throw qDelErr;
       
       setMessage('Question successfully deleted.');
       setQuestions(prev => prev.filter(q => q.id !== questionId));
@@ -125,6 +138,7 @@ export default function AdminQuestionManager() {
       opt2: q.options[1]?.option_text || '',
       opt3: q.options[2]?.option_text || '',
       opt4: q.options[3]?.option_text || '',
+      opt5: q.options[4]?.option_text || '',
       correct_option_number: q.correct_option_number || 1
     });
   };
@@ -146,14 +160,21 @@ export default function AdminQuestionManager() {
 
       if (qErr) throw qErr;
 
-      await supabase.from('question_options').delete().eq('question_id', qId);
+      const { error: delOptErr } = await supabase.from('question_options').delete().eq('question_id', qId);
+      if (delOptErr) throw delOptErr;
 
-      const newOptions = [
-        { option_id: 'OPT_' + Math.random().toString(36).substring(2, 11), question_id: qId, option_text: editForm.opt1, is_correct: Number(editForm.correct_option_number) === 1 },
-        { option_id: 'OPT_' + Math.random().toString(36).substring(2, 11), question_id: qId, option_text: editForm.opt2, is_correct: Number(editForm.correct_option_number) === 2 },
-        { option_id: 'OPT_' + Math.random().toString(36).substring(2, 11), question_id: qId, option_text: editForm.opt3, is_correct: Number(editForm.correct_option_number) === 3 },
-        { option_id: 'OPT_' + Math.random().toString(36).substring(2, 11), question_id: qId, option_text: editForm.opt4, is_correct: Number(editForm.correct_option_number) === 4 }
-      ];
+      const optTexts = [editForm.opt1, editForm.opt2, editForm.opt3, editForm.opt4];
+      if (editForm.opt5 && editForm.opt5.trim() !== '') {
+        optTexts.push(editForm.opt5);
+      }
+
+      const newOptions = optTexts.map((optText, idx) => ({
+        option_id: 'OPT_' + Math.random().toString(36).substring(2, 11),
+        question_id: qId,
+        option_text: optText,
+        is_correct: Number(editForm.correct_option_number) === idx + 1,
+        option_index: idx + 1
+      }));
 
       const { error: optErr } = await supabase.from('question_options').insert(newOptions);
       if (optErr) throw optErr;
@@ -328,11 +349,11 @@ export default function AdminQuestionManager() {
                 </div>
 
                 <div>
-                  <label className="block uppercase tracking-wider text-[oklch(0.68_0.04_265)] mb-1">Correct Option Number (1 - 4)</label>
+                  <label className="block uppercase tracking-wider text-[oklch(0.68_0.04_265)] mb-1">Correct Option Number (1 - 5)</label>
                   <input
                     type="number"
                     min="1"
-                    max="4"
+                    max="5"
                     required
                     value={editForm.correct_option_number}
                     onChange={(e) => setEditForm({...editForm, correct_option_number: e.target.value})}
@@ -379,6 +400,15 @@ export default function AdminQuestionManager() {
                     required
                     value={editForm.opt4}
                     onChange={(e) => setEditForm({...editForm, opt4: e.target.value})}
+                    className="w-full bg-[oklch(0.16_0.03_265)] border border-white/10 rounded-xl p-3 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block uppercase tracking-wider text-[oklch(0.68_0.04_265)] mb-1">Option 5 Text (Optional)</label>
+                  <input
+                    type="text"
+                    value={editForm.opt5}
+                    onChange={(e) => setEditForm({...editForm, opt5: e.target.value})}
                     className="w-full bg-[oklch(0.16_0.03_265)] border border-white/10 rounded-xl p-3 text-sm text-white"
                   />
                 </div>

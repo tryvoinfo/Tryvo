@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { supabase } from '../supabaseClient';
 import katex from 'katex';
 import ReactApexChart from 'react-apexcharts';
@@ -147,7 +147,7 @@ function DIChartRenderer({ chartType, categories, data, tableData, theme }) {
   if (typeof tableData === 'string') {
     try {
       parsedTable = JSON.parse(tableData);
-    } catch (e) {
+    } catch {
       parsedTable = null;
     }
   }
@@ -262,7 +262,7 @@ function MathText({ text }) {
         try {
           const renderedMath = katex.renderToString(formula.trim(), { displayMode: false, throwOnError: false });
           processed = processed.substring(0, startIndex) + renderedMath + processed.substring(endIndex + 2);
-        } catch (e) {
+        } catch {
           break;
         }
       } else {
@@ -273,15 +273,15 @@ function MathText({ text }) {
     processed = processed.replace(/\$\$([\s\S]*?)\$\$/g, (match, formula) => {
       try {
         return katex.renderToString(formula.trim(), { displayMode: true, throwOnError: false });
-      } catch (e) {
+      } catch {
         return match;
       }
     });
 
-    processed = processed.replace(/\$([^\$\n]+?)\$/g, (match, formula) => {
+    processed = processed.replace(/\$([^$\n]+?)\$/g, (match, formula) => {
       try {
         return katex.renderToString(formula.trim(), { displayMode: false, throwOnError: false });
-      } catch (e) {
+      } catch {
         return match;
       }
     });
@@ -291,6 +291,62 @@ function MathText({ text }) {
 
   return <span className="break-words" dangerouslySetInnerHTML={{ __html: htmlContent }} />;
 }
+
+const parseJsonSafe = (val, fallback = null) => {
+  if (val === undefined || val === null || val === '') return fallback;
+  if (typeof val !== 'string') return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return fallback;
+  }
+};
+
+const getSubtopicCategory = (sub) => {
+  if (!sub) return 'Technical';
+  if (sub.category) return sub.category;
+  if (sub.section_name) return sub.section_name;
+
+  const name = (sub.subtopic_name || sub.name || '').toLowerCase();
+  if (
+    name.includes('simplification') ||
+    name.includes('arithmetic') ||
+    name.includes('series') ||
+    name.includes('data interpretation') ||
+    name.includes('approximation')
+  ) {
+    return 'Numerical Ability';
+  }
+  if (
+    name.includes('cloze') ||
+    name.includes('error') ||
+    name.includes('filler') ||
+    name.includes('reading') ||
+    name.includes('vocab')
+  ) {
+    return 'English Language';
+  }
+  if (
+    name.includes('puzzle') ||
+    name.includes('seating') ||
+    name.includes('syllogism') ||
+    name.includes('blood') ||
+    name.includes('testing') ||
+    name.includes('venn')
+  ) {
+    return 'Reasoning Ability';
+  }
+  return 'Technical';
+};
+
+const isOptionMatch = (opt, selectedId) => {
+  if (!opt || selectedId === undefined || selectedId === null) return false;
+  return (
+    (opt.option_id !== undefined && opt.option_id === selectedId) ||
+    (opt.id !== undefined && opt.id === selectedId) ||
+    (opt.option_text !== undefined && opt.option_text === selectedId)
+  );
+};
 
 const resolveChartConfig = (q) => {
   if (!q) return null;
@@ -410,6 +466,11 @@ export default function ExamPortal({ theme = 'dark' }) {
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
   const [examOptionsLimit, setExamOptionsLimit] = useState(4);
 
+  const timeLeftRef = useRef(0);
+  const sectionTimeLeftsRef = useRef({});
+  const isSubmittingRef = useRef(false);
+  const handleSubmitTestRef = useRef(null);
+
   const isDark = theme === 'dark';
   const isMono = theme === 'light-mono';
 
@@ -524,7 +585,7 @@ export default function ExamPortal({ theme = 'dark' }) {
         if (subtopicsData && subtopicsData.length > 0) {
           setSubtopics(subtopicsData);
           const firstSub = subtopicsData[0];
-          setSelectedMainCategory(firstSub.category || firstSub.section_name || 'Technical');
+          setSelectedMainCategory(getSubtopicCategory(firstSub));
           setSelectedSubtopicId(firstSub.subtopic_id || firstSub.id);
         }
 
@@ -560,20 +621,23 @@ export default function ExamPortal({ theme = 'dark' }) {
 
   const startExam = async () => {
     setLoading(true);
+    isSubmittingRef.current = false;
     let testDurationMinutes = 60;
 
     try {
-      const activeExam = exams.find((e) => (e.exam_id || e.id) === selectedExamId);
+      const activeExam = exams.find((e) => String(e.exam_id || e.id) === String(selectedExamId));
       let targetOptionsCount = 4;
 
       if (activeExam) {
-        testDurationMinutes = activeExam.duration_minutes || 60;
+        testDurationMinutes = Number(activeExam.duration_minutes) || 60;
         targetOptionsCount = activeExam.options_count || 4;
       }
       setExamOptionsLimit(targetOptionsCount);
 
-      const { data: allQuestions } = await supabase.from('questions').select('*, passages(*)');
-      const { data: allSubtopics } = await supabase.from('subtopics').select('*');
+      const { data: rawQuestions } = await supabase.from('questions').select('*, passages(*)');
+      const { data: rawSubtopics } = await supabase.from('subtopics').select('*');
+      const allQuestions = rawQuestions || [];
+      const allSubtopics = rawSubtopics || [];
 
       const examIdValue = selectedExamId;
       const { data: sectionsData, error: secError } = await supabase
@@ -630,16 +694,20 @@ export default function ExamPortal({ theme = 'dark' }) {
           allSelectedQuestions.push(...limitedQuestions);
         }
 
-        const questionIds = allSelectedQuestions.map((q) => q.question_id || q.id);
-        const { data: matchedOptions } = await supabase
-          .from('question_options')
-          .select('*')
-          .in('question_id', questionIds);
+        const questionIds = allSelectedQuestions.map((q) => q.question_id || q.id).filter(Boolean);
+        let matchedOptions = [];
+        if (questionIds.length > 0) {
+          const { data: optData } = await supabase
+            .from('question_options')
+            .select('*')
+            .in('question_id', questionIds);
+          matchedOptions = optData || [];
+        }
 
         for (const secId in sectionTempMap) {
           finalSectionMap[secId] = sectionTempMap[secId].map((q) => {
             const qId = q.question_id || q.id;
-            const rawOpts = (matchedOptions || []).filter(
+            const rawOpts = matchedOptions.filter(
               (o) => String(o.question_id || o.qid || '').trim() === String(qId).trim()
             );
 
@@ -651,13 +719,17 @@ export default function ExamPortal({ theme = 'dark' }) {
           });
         }
 
+        const totalTimeSecs = testDurationMinutes * 60;
+        timeLeftRef.current = totalTimeSecs;
+        sectionTimeLeftsRef.current = { ...initialSectionTimes };
+
         setSections(sectionsData);
         setSectionQuestionsMap(finalSectionMap);
         setSectionTimeLefts(initialSectionTimes);
         setCompletedSections(new Set());
         setActiveSectionIndex(0);
         setCurrentIndex(0);
-        setTimeLeft(testDurationMinutes * 60);
+        setTimeLeft(totalTimeSecs);
         setUserAnswers({});
         setQuestionTimers({});
         setReviewStatus({});
@@ -666,7 +738,7 @@ export default function ExamPortal({ theme = 'dark' }) {
         setVisitedQuestions(firstQId ? new Set([firstQId]) : new Set());
         setStage('exam');
       } else if (testMode === 'Time-Based Practice') {
-        testDurationMinutes = Number(practiceMinutes);
+        testDurationMinutes = Number(practiceMinutes) || 15;
         const totalSeconds = testDurationMinutes * 60;
 
         const activeSprintSections =
@@ -674,7 +746,7 @@ export default function ExamPortal({ theme = 'dark' }) {
             ? sectionsData
             : [{ section_id: 'SPRINT_DEF', section_name: 'Practice Module', no_of_questions: 10 }];
 
-        const timePerCategory = totalSeconds / activeSprintSections.length;
+        const timePerCategory = Math.round(totalSeconds / activeSprintSections.length);
         const finalSectionMap = {};
         const initialSectionTimes = {};
         const allSprintQuestions = [];
@@ -715,16 +787,20 @@ export default function ExamPortal({ theme = 'dark' }) {
           allSprintQuestions.push(...shuffled);
         });
 
-        const sprintQIds = allSprintQuestions.map((q) => q.question_id || q.id);
-        const { data: sprintOptions } = await supabase
-          .from('question_options')
-          .select('*')
-          .in('question_id', sprintQIds);
+        const sprintQIds = allSprintQuestions.map((q) => q.question_id || q.id).filter(Boolean);
+        let sprintOptions = [];
+        if (sprintQIds.length > 0) {
+          const { data: optData } = await supabase
+            .from('question_options')
+            .select('*')
+            .in('question_id', sprintQIds);
+          sprintOptions = optData || [];
+        }
 
         for (const secId in sprintTempMap) {
           finalSectionMap[secId] = sprintTempMap[secId].map((q) => {
             const qId = q.question_id || q.id;
-            const rawOpts = (sprintOptions || []).filter(
+            const rawOpts = sprintOptions.filter(
               (o) => String(o.question_id || o.qid || '').trim() === String(qId).trim()
             );
 
@@ -735,6 +811,9 @@ export default function ExamPortal({ theme = 'dark' }) {
             };
           });
         }
+
+        timeLeftRef.current = totalSeconds;
+        sectionTimeLeftsRef.current = { ...initialSectionTimes };
 
         setSections(activeSprintSections);
         setSectionQuestionsMap(finalSectionMap);
@@ -752,7 +831,7 @@ export default function ExamPortal({ theme = 'dark' }) {
         setStage('exam');
       } else {
         testDurationMinutes = 30;
-        const selectedSub = subtopics.find((s) => (s.subtopic_id || s.id) === selectedSubtopicId);
+        const selectedSub = subtopics.find((s) => String(s.subtopic_id || s.id) === String(selectedSubtopicId));
         const subName = (selectedSub?.subtopic_name || selectedSub?.name || '').toLowerCase();
 
         let loadedQuestions = [];
@@ -762,12 +841,8 @@ export default function ExamPortal({ theme = 'dark' }) {
           if (diData && diData.length > 0) {
             const shuffledDi = shuffleArray(diData);
             loadedQuestions = shuffledDi.slice(0, 20).map((di) => {
-              let parsedOptions = [];
-              try {
-                parsedOptions = typeof di.options === 'string' ? JSON.parse(di.options) : di.options;
-              } catch (e) {
-                parsedOptions = [];
-              }
+              const parsedRaw = parseJsonSafe(di.options, []);
+              const parsedOptions = Array.isArray(parsedRaw) ? parsedRaw : [];
 
               const formattedOptions = parsedOptions.slice(0, targetOptionsCount).map((optText, oIdx) => ({
                 id: `di_opt_${oIdx}`,
@@ -780,9 +855,9 @@ export default function ExamPortal({ theme = 'dark' }) {
                 question_id: di.id,
                 question_text: di.question_text,
                 question_options: formattedOptions,
-                chart_data: typeof di.chart_data === 'string' ? JSON.parse(di.chart_data) : di.chart_data,
-                chart_categories: typeof di.chart_categories === 'string' ? JSON.parse(di.chart_categories) : di.chart_categories,
-                table_data: typeof di.table_data === 'string' ? JSON.parse(di.table_data) : di.table_data
+                chart_data: parseJsonSafe(di.chart_data, null),
+                chart_categories: parseJsonSafe(di.chart_categories, null),
+                table_data: parseJsonSafe(di.table_data, null)
               };
             });
           }
@@ -807,7 +882,7 @@ export default function ExamPortal({ theme = 'dark' }) {
             if (qByName) qData = qByName;
           }
 
-          const shuffled = (qData || []).sort(() => 0.5 - Math.random());
+          const shuffled = shuffleArray(qData || []);
           loadedQuestions = shuffled.slice(0, 20);
         }
 
@@ -818,17 +893,21 @@ export default function ExamPortal({ theme = 'dark' }) {
         }
 
         const qIdKey = loadedQuestions[0].question_id !== undefined ? 'question_id' : 'id';
-        const topicQIds = loadedQuestions.map((q) => q[qIdKey]);
-        const { data: topicOptions } = await supabase
-          .from('question_options')
-          .select('*')
-          .in('question_id', topicQIds);
+        const topicQIds = loadedQuestions.map((q) => q[qIdKey]).filter(Boolean);
+        let topicOptions = [];
+        if (topicQIds.length > 0) {
+          const { data: optData } = await supabase
+            .from('question_options')
+            .select('*')
+            .in('question_id', topicQIds);
+          topicOptions = optData || [];
+        }
 
         const finalQuestions = loadedQuestions.map((q) => {
           const qId = q[qIdKey];
           const rawOpts =
             q.question_options ||
-            (topicOptions || []).filter((o) => String(o.question_id || o.qid || '').trim() === String(qId).trim());
+            topicOptions.filter((o) => String(o.question_id || o.qid || '').trim() === String(qId).trim());
 
           return {
             ...q,
@@ -838,18 +917,22 @@ export default function ExamPortal({ theme = 'dark' }) {
         });
 
         const moduleDisplayName = selectedSub?.subtopic_name || selectedSub?.name || testMode;
+        const practiceSecs = testDurationMinutes * 60;
+        timeLeftRef.current = practiceSecs;
+        sectionTimeLeftsRef.current = { PRACTICE: practiceSecs };
 
         setSections([{ section_id: 'PRACTICE', section_name: moduleDisplayName }]);
         setSectionQuestionsMap({ PRACTICE: finalQuestions });
-        setSectionTimeLefts({ PRACTICE: testDurationMinutes * 60 });
+        setSectionTimeLefts({ PRACTICE: practiceSecs });
         setCompletedSections(new Set());
         setActiveSectionIndex(0);
         setCurrentIndex(0);
-        setTimeLeft(testDurationMinutes * 60);
+        setTimeLeft(practiceSecs);
         setUserAnswers({});
         setQuestionTimers({});
         setReviewStatus({});
-        setVisitedQuestions(new Set([finalQuestions[0]?.question_id]));
+        const firstTopicQId = finalQuestions[0]?.question_id;
+        setVisitedQuestions(firstTopicQId ? new Set([firstTopicQId]) : new Set());
         setStage('exam');
       }
     } catch (err) {
@@ -860,52 +943,142 @@ export default function ExamPortal({ theme = 'dark' }) {
     }
   };
 
-  const getCurrentActiveQuestions = () => {
+  const getCurrentActiveQuestions = useCallback(() => {
     if (sections.length === 0) return [];
     const activeSecId = sections[activeSectionIndex]?.section_id || sections[activeSectionIndex]?.id;
     return sectionQuestionsMap[activeSecId] || [];
-  };
+  }, [sections, activeSectionIndex, sectionQuestionsMap]);
+
+  const handleSubmitTest = useCallback(async () => {
+    if (isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+
+    let score = 0;
+    let attempted = 0;
+    let correctCount = 0;
+    let totalQCount = 0;
+
+    Object.values(sectionQuestionsMap).forEach((qList) => {
+      totalQCount += qList.length;
+      qList.forEach((q) => {
+        const selectedOptId = userAnswers[q.question_id];
+        const correctOpt = q.question_options?.find((o) => o.is_correct);
+
+        if (selectedOptId) {
+          attempted += 1;
+          if (correctOpt && isOptionMatch(correctOpt, selectedOptId)) {
+            score += 1;
+            correctCount += 1;
+          } else {
+            score -= 0.25;
+          }
+        }
+      });
+    });
+
+    const accuracy = attempted > 0 ? ((correctCount / attempted) * 100).toFixed(2) : 0;
+
+    const resultData = {
+      totalQuestions: totalQCount,
+      attempted,
+      correctCount,
+      score: Number(score.toFixed(2)),
+      accuracy
+    };
+
+    setAttemptResult(resultData);
+    setStage('result');
+
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const userSessionStr = localStorage.getItem('tryvo_user_session');
+      const parsedUser = userSessionStr ? JSON.parse(userSessionStr) : null;
+      const userId = session?.user?.id || parsedUser?.id || null;
+      const userEmail = session?.user?.email || parsedUser?.email || null;
+
+      if (userId || userEmail) {
+        const activeExamObj = exams.find((e) => String(e.exam_id || e.id) === String(selectedExamId));
+        const examTitleName =
+          testMode === 'Full-Length Mock'
+            ? activeExamObj?.exam_name || activeExamObj?.name || 'Full Mock Exam'
+            : `${testMode} Session`;
+
+        const payloadWithEmail = {
+          user_id: userId,
+          user_email: userEmail,
+          exam_title: examTitleName,
+          score: Number(score.toFixed(2)),
+          total_marks: totalQCount,
+          category: testMode
+        };
+
+        let { error: subErr } = await supabase.from('exam_submissions').insert([payloadWithEmail]);
+
+        if (subErr && String(subErr.message || '').includes('user_email')) {
+          const payloadWithoutEmail = {
+            user_id: payloadWithEmail.user_id,
+            exam_title: payloadWithEmail.exam_title,
+            score: payloadWithEmail.score,
+            total_marks: payloadWithEmail.total_marks,
+            category: payloadWithEmail.category
+          };
+          const retry = await supabase.from('exam_submissions').insert([payloadWithoutEmail]);
+          subErr = retry.error;
+        }
+
+        if (subErr) {
+          console.error('Failed to insert exam submission:', subErr);
+        }
+      }
+    } catch (err) {
+      console.error('Error recording exam submission to analytics:', err);
+    }
+  }, [sectionQuestionsMap, userAnswers, exams, selectedExamId, testMode]);
+
+  useEffect(() => {
+    handleSubmitTestRef.current = handleSubmitTest;
+  }, [handleSubmitTest]);
 
   useEffect(() => {
     if (stage !== 'exam') return;
 
     const timer = setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          handleSubmitTest();
-          return 0;
-        }
-        return prev - 1;
-      });
+      const nextTimeLeft = Math.max(0, timeLeftRef.current - 1);
+      timeLeftRef.current = nextTimeLeft;
+      setTimeLeft(nextTimeLeft);
+
+      if (nextTimeLeft <= 0) {
+        clearInterval(timer);
+        handleSubmitTestRef.current?.();
+        return;
+      }
 
       if (testMode === 'Full-Length Mock' && mockTimingMode === 'strict' && sections.length > 0) {
         const activeSecId = sections[activeSectionIndex]?.section_id || sections[activeSectionIndex]?.id;
         if (activeSecId) {
-          setSectionTimeLefts((prev) => {
-            const currentSecTime = prev[activeSecId] ?? 0;
-            if (currentSecTime <= 1) {
-              if (activeSectionIndex < sections.length - 1) {
-                setCompletedSections((comp) => new Set([...comp, activeSecId]));
-                setActiveSectionIndex((idx) => {
-                  const nextIdx = idx + 1;
-                  const nextSecId = sections[nextIdx]?.section_id || sections[nextIdx]?.id;
-                  const firstQId = sectionQuestionsMap[nextSecId]?.[0]?.question_id;
-                  if (firstQId) {
-                    setVisitedQuestions((vSet) => new Set([...vSet, firstQId]));
-                  }
-                  return nextIdx;
-                });
-                setCurrentIndex(0);
-                return { ...prev, [activeSecId]: 0 };
-              } else {
-                clearInterval(timer);
-                handleSubmitTest();
-                return { ...prev, [activeSecId]: 0 };
+          const currentSecTime = sectionTimeLeftsRef.current[activeSecId] ?? 0;
+          const nextSecTime = Math.max(0, currentSecTime - 1);
+          sectionTimeLeftsRef.current[activeSecId] = nextSecTime;
+          setSectionTimeLefts((prev) => ({ ...prev, [activeSecId]: nextSecTime }));
+
+          if (nextSecTime <= 0) {
+            if (activeSectionIndex < sections.length - 1) {
+              const nextIdx = activeSectionIndex + 1;
+              const nextSecId = sections[nextIdx]?.section_id || sections[nextIdx]?.id;
+              const firstQId = sectionQuestionsMap[nextSecId]?.[0]?.question_id;
+
+              setCompletedSections((comp) => new Set([...comp, activeSecId]));
+              setActiveSectionIndex(nextIdx);
+              setCurrentIndex(0);
+              if (firstQId) {
+                setVisitedQuestions((vSet) => new Set([...vSet, firstQId]));
               }
+            } else {
+              clearInterval(timer);
+              handleSubmitTestRef.current?.();
+              return;
             }
-            return { ...prev, [activeSecId]: currentSecTime - 1 };
-          });
+          }
         }
       }
 
@@ -920,7 +1093,7 @@ export default function ExamPortal({ theme = 'dark' }) {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [stage, currentIndex, activeSectionIndex, sections, sectionQuestionsMap, testMode, mockTimingMode]);
+  }, [stage, currentIndex, activeSectionIndex, sections, sectionQuestionsMap, testMode, mockTimingMode, getCurrentActiveQuestions]);
 
   const handleSelectSection = (index) => {
     if (mockTimingMode === 'strict') {
@@ -989,88 +1162,6 @@ export default function ExamPortal({ theme = 'dark' }) {
       handleSelectQuestion(currentIndex + 1);
     } else if (activeSectionIndex < sections.length - 1 && mockTimingMode !== 'strict') {
       handleSelectSection(activeSectionIndex + 1);
-    }
-  };
-
-  const handleSubmitTest = async () => {
-    let score = 0;
-    let attempted = 0;
-    let correctCount = 0;
-    let totalQCount = 0;
-
-    Object.values(sectionQuestionsMap).forEach((qList) => {
-      totalQCount += qList.length;
-      qList.forEach((q) => {
-        const selectedOptId = userAnswers[q.question_id];
-        const correctOpt = q.question_options?.find((o) => o.is_correct);
-
-        if (selectedOptId) {
-          attempted += 1;
-          if (
-            correctOpt &&
-            (correctOpt.option_id === selectedOptId ||
-              correctOpt.id === selectedOptId ||
-              correctOpt.option_text === selectedOptId)
-          ) {
-            score += 1;
-            correctCount += 1;
-          } else {
-            score -= 0.25;
-          }
-        }
-      });
-    });
-
-    const accuracy = attempted > 0 ? ((correctCount / attempted) * 100).toFixed(2) : 0;
-
-    const resultData = {
-      totalQuestions: totalQCount,
-      attempted,
-      correctCount,
-      score: Number(score.toFixed(2)),
-      accuracy
-    };
-
-    setAttemptResult(resultData);
-    setStage('result');
-
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const userSessionStr = localStorage.getItem('tryvo_user_session');
-      const parsedUser = userSessionStr ? JSON.parse(userSessionStr) : null;
-      const userId = session?.user?.id || parsedUser?.id || null;
-      const userEmail = session?.user?.email || parsedUser?.email || null;
-
-      if (userId || userEmail) {
-        const activeExamObj = exams.find((e) => (e.exam_id || e.id) === selectedExamId);
-        const examTitleName =
-          testMode === 'Full-Length Mock'
-            ? activeExamObj?.exam_name || activeExamObj?.name || 'Full Mock Exam'
-            : `${testMode} Session`;
-
-        const payloadWithEmail = {
-          user_id: userId,
-          user_email: userEmail,
-          exam_title: examTitleName,
-          score: Number(score.toFixed(2)),
-          total_marks: totalQCount,
-          category: testMode
-        };
-
-        let { error: subErr } = await supabase.from('exam_submissions').insert([payloadWithEmail]);
-
-        if (subErr && String(subErr.message || '').includes('user_email')) {
-          const { user_email, ...payloadWithoutEmail } = payloadWithEmail;
-          const retry = await supabase.from('exam_submissions').insert([payloadWithoutEmail]);
-          subErr = retry.error;
-        }
-
-        if (subErr) {
-          console.error('Failed to insert exam submission:', subErr);
-        }
-      }
-    } catch (err) {
-      console.error('Error recording exam submission to analytics:', err);
     }
   };
 
@@ -1151,46 +1242,12 @@ export default function ExamPortal({ theme = 'dark' }) {
   }
 
   if (stage === 'config') {
-    const getSubtopicCategory = (sub) => {
-      if (sub.category) return sub.category;
-      if (sub.section_name) return sub.section_name;
-
-      const name = (sub.subtopic_name || sub.name || '').toLowerCase();
-      if (
-        name.includes('simplification') ||
-        name.includes('arithmetic') ||
-        name.includes('series') ||
-        name.includes('data interpretation') ||
-        name.includes('approximation')
-      ) {
-        return 'Numerical Ability';
-      } else if (
-        name.includes('cloze') ||
-        name.includes('error') ||
-        name.includes('filler') ||
-        name.includes('reading') ||
-        name.includes('vocab')
-      ) {
-        return 'English Language';
-      } else if (
-        name.includes('puzzle') ||
-        name.includes('seating') ||
-        name.includes('syllogism') ||
-        name.includes('blood') ||
-        name.includes('testing') ||
-        name.includes('venn')
-      ) {
-        return 'Reasoning Ability';
-      }
-      return 'Technical';
-    };
     const mainCategories = [...new Set(subtopics.map((sub) => getSubtopicCategory(sub)))];
+    const activeMainCategory = mainCategories.includes(selectedMainCategory)
+      ? selectedMainCategory
+      : (mainCategories[0] || '');
 
-    if (!selectedMainCategory && mainCategories.length > 0) {
-      setSelectedMainCategory(mainCategories[0]);
-    }
-
-    const filteredSubtopics = subtopics.filter((sub) => getSubtopicCategory(sub) === selectedMainCategory);
+    const filteredSubtopics = subtopics.filter((sub) => getSubtopicCategory(sub) === activeMainCategory);
 
     return (
       <div className={`flex-1 flex flex-col justify-center px-6 lg:px-20 py-12 relative overflow-hidden font-sans transition-colors duration-200 ${
@@ -1425,11 +1482,11 @@ export default function ExamPortal({ theme = 'dark' }) {
                             ? 'bg-white border-2 border-black text-black'
                             : 'bg-slate-50 border-slate-300 text-slate-900 focus:border-red-600'
                         }`}
-                        value={selectedMainCategory}
+                        value={activeMainCategory}
                         onChange={(e) => {
                           const newCat = e.target.value;
                           setSelectedMainCategory(newCat);
-                          const matchingSubs = subtopics.filter((sub) => (sub.category || sub.section_name || 'Technical') === newCat);
+                          const matchingSubs = subtopics.filter((sub) => getSubtopicCategory(sub) === newCat);
                           if (matchingSubs.length > 0) {
                             setSelectedSubtopicId(matchingSubs[0].subtopic_id || matchingSubs[0].id);
                           }
@@ -1668,7 +1725,7 @@ export default function ExamPortal({ theme = 'dark' }) {
                     : 'bg-white text-slate-700 hover:text-slate-900 border border-slate-300 shadow-xs'
                 }`}
               >
-                {cleanText(sec.section_name).toUpperCase()} ({sectionQuestionsMap[secId]?.length || 0}) {mockTimingMode === 'strict' && !isCurrent && '🔒'}
+                {cleanText(sec.section_name).toUpperCase()} ({sectionQuestionsMap[secId]?.length || 0}) {mockTimingMode === 'strict' && !isCurrent && (completedSections.has(secId) ? '✓' : '🔒')}
               </button>
             );
           })}
@@ -1740,7 +1797,7 @@ export default function ExamPortal({ theme = 'dark' }) {
                         if (typeof rawOpts === 'string') {
                           try {
                             rawOpts = JSON.parse(rawOpts);
-                          } catch (e) {
+                          } catch {
                             rawOpts = [];
                           }
                         }
@@ -1763,14 +1820,14 @@ export default function ExamPortal({ theme = 'dark' }) {
                         }
 
                         return displayOpts.map((opt, oIndex) => {
-                          const optId = opt.option_id || opt.id || `opt_${oIndex}`;
                           const optText = opt.option_text || opt.text || opt;
+                          const optId = opt.option_id || opt.id || optText;
                           const isChecked = userAnswers[currentQ.question_id] === optId || userAnswers[currentQ.question_id] === optText;
 
                           return (
                             <div
-                              key={optId}
-                              onClick={() => handleOptionSelect(optId || optText)}
+                              key={`${optId}_${oIndex}`}
+                              onClick={() => handleOptionSelect(optId)}
                               className={`flex items-center gap-4 p-4 rounded-2xl border cursor-pointer transition ${
                                 isChecked
                                   ? isDark
@@ -1953,12 +2010,11 @@ export default function ExamPortal({ theme = 'dark' }) {
       qList.forEach((q) => {
         const studentAns = userAnswers[q.question_id];
         const correctOpt = q.question_options?.find((o) => o.is_correct);
-        const correctOptId = correctOpt?.option_id || correctOpt?.id || correctOpt?.option_text;
         totalTime += questionTimers[q.question_id] || 0;
 
         if (!studentAns) {
           unattempted++;
-        } else if (studentAns === correctOptId) {
+        } else if (correctOpt && isOptionMatch(correctOpt, studentAns)) {
           correct++;
         } else {
           incorrect++;
@@ -2120,8 +2176,7 @@ export default function ExamPortal({ theme = 'dark' }) {
             {allQs.map((q, idx) => {
               const studentAnswerId = userAnswers[q.question_id];
               const correctOption = q.question_options?.find((o) => o.is_correct);
-              const correctOptId = correctOption?.option_id || correctOption?.id || correctOption?.option_text;
-              const isCorrect = studentAnswerId === correctOptId;
+              const isCorrect = Boolean(correctOption && isOptionMatch(correctOption, studentAnswerId));
               const timeSpentSecs = questionTimers[q.question_id] || 0;
 
               return (

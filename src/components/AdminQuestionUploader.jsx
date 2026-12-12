@@ -1,10 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { createClient } from '@supabase/supabase-js';
-
-// Initialize Supabase (Use your actual URL and public/publishable key)
-const supabaseUrl = 'https://wbcdiewohpngqbeqrfmb.supabase.co';
-const supabaseAnonKey = 'sb_publishable_d21wos13j9x7K-w1h8vsw_0gPm_j1y'; 
-const supabase = createClient(supabaseUrl, supabaseAnonKey);
+import { supabase } from '../supabaseClient';
 
 export default function AdminQuestionUploader() {
   const [sections, setSections] = useState([]);

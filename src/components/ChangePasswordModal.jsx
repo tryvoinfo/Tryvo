@@ -1,13 +1,20 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '../supabaseClient';
 
-export default function ChangePasswordModal({ isOpen, onClose }) {
+export default function ChangePasswordModal({ isOpen, onClose, user }) {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
+  const closeTimeoutRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimeoutRef.current) clearTimeout(closeTimeoutRef.current);
+    };
+  }, []);
 
   if (!isOpen) return null;
 
@@ -29,33 +36,74 @@ export default function ChangePasswordModal({ isOpen, onClose }) {
     setLoading(true);
 
     try {
-      // 1. Get current user session email
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session?.user?.email) throw new Error('No active user session found.');
 
-      // 2. Verify current password by attempting a quick re-sign-in
-      const { error: verifyError } = await supabase.auth.signInWithPassword({
-        email: session.user.email,
-        password: currentPassword,
-      });
+      if (session?.user?.email) {
+        const { error: verifyError } = await supabase.auth.signInWithPassword({
+          email: session.user.email,
+          password: currentPassword,
+        });
 
-      if (verifyError) {
-        throw new Error('Incorrect current password entered.');
+        if (verifyError) {
+          throw new Error('Incorrect current password entered.');
+        }
+
+        const { error: updateError } = await supabase.auth.updateUser({
+          password: newPassword,
+        });
+
+        if (updateError) throw updateError;
+      } else {
+        // Fallback to whitelist table auth used by App.jsx
+        let userEmail = user?.email;
+        if (!userEmail) {
+          try {
+            const sessionStr = localStorage.getItem('tryvo_user_session');
+            userEmail = sessionStr ? JSON.parse(sessionStr)?.email : null;
+          } catch {
+            userEmail = null;
+          }
+        }
+
+        if (!userEmail) throw new Error('No active user session found.');
+        const cleanEmail = userEmail.trim().toLowerCase();
+
+        const { data: whitelist, error: whitelistError } = await supabase
+          .from('allowed_users')
+          .select('*')
+          .eq('email', cleanEmail)
+          .maybeSingle();
+
+        if (whitelistError || !whitelist) {
+          throw new Error('User account record not found.');
+        }
+
+        const storedPassword = whitelist.password || 'Tryvo@2026';
+        if (currentPassword.trim() !== storedPassword) {
+          throw new Error('Incorrect current password entered.');
+        }
+
+        const { error: updateErr } = await supabase
+          .from('allowed_users')
+          .update({ password: newPassword })
+          .eq('email', cleanEmail);
+
+        if (updateErr) {
+          const { error: rpcErr } = await supabase.rpc('admin_upsert_user_auth', {
+            target_email: cleanEmail,
+            new_password: newPassword,
+          });
+          if (rpcErr) throw updateErr;
+        }
       }
-
-      // 3. Update to the new password
-      const { error: updateError } = await supabase.auth.updateUser({
-        password: newPassword,
-      });
-
-      if (updateError) throw updateError;
 
       setSuccessMessage('Password successfully updated!');
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
 
-      setTimeout(() => {
+      if (closeTimeoutRef.current) clearTimeout(closeTimeoutRef.current);
+      closeTimeoutRef.current = setTimeout(() => {
         onClose();
         setSuccessMessage('');
       }, 1500);

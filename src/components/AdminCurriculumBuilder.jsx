@@ -1,5 +1,47 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../supabaseClient';
+
+const AVAILABLE_CATEGORIES = [
+  { id: 'cat_num', name: 'Numerical Ability' },
+  { id: 'cat_eng', name: 'English Language' },
+  { id: 'cat_reas', name: 'Reasoning Ability' },
+  { id: 'cat_gk', name: 'General Awareness' }
+];
+
+const INITIAL_SUBTOPICS = [
+  { id: 'sub_app', name: 'Approximation & Simplification', category: 'Numerical Ability' },
+  { id: 'sub_di', name: 'Data Interpretation (DI)', category: 'Numerical Ability' },
+  { id: 'sub_ser', name: 'Number Series', category: 'Numerical Ability' },
+  { id: 'sub_cloze', name: 'Cloze Test', category: 'English Language' },
+  { id: 'sub_err', name: 'Error Detection', category: 'English Language' },
+  { id: 'sub_rc', name: 'Reading Comprehension', category: 'English Language' },
+  { id: 'sub_puz', name: 'Seating Arrangement & Puzzles', category: 'Reasoning Ability' },
+  { id: 'sub_syl', name: 'Syllogism', category: 'Reasoning Ability' }
+];
+
+const buildExamTree = (examId, secMap, subsList) => {
+  if (!examId) return [];
+  const examSections = secMap[examId] || [];
+
+  return examSections.map((sec) => {
+    const secId = sec.section_id || sec.id;
+    const secName = (sec.section_name || '').trim().toLowerCase();
+    const firstWord = secName.split(/\s+/)[0] || '';
+
+    const matchedSubs = subsList.filter((sub) => {
+      if (sub.section_id && String(sub.section_id) === String(secId)) return true;
+      const subCat = (sub.category || '').trim().toLowerCase();
+      return Boolean(firstWord && subCat.includes(firstWord));
+    });
+
+    return {
+      name: sec.section_name,
+      section_id: secId,
+      no_of_questions: sec.no_of_questions !== undefined ? sec.no_of_questions : 20,
+      subtopics: matchedSubs.map((s) => ({ id: s.id, name: s.name }))
+    };
+  });
+};
 
 const cleanText = (text) => {
   if (!text) return '';
@@ -15,28 +57,11 @@ export default function AdminCurriculumBuilder() {
   const [activeStudioTab, setActiveStudioTab] = useState('canvas'); // 'canvas' | 'manager'
   const [exams, setExams] = useState([]);
   const [selectedExamId, setSelectedExamId] = useState('');
-  
+
   // Subtopic weight percentage tracking state
   const [subWeights, setSubWeights] = useState({});
-  
-  // Master elements palette
-  const [availableCategories, setAvailableCategories] = useState([
-    { id: 'cat_num', name: 'Numerical Ability' },
-    { id: 'cat_eng', name: 'English Language' },
-    { id: 'cat_reas', name: 'Reasoning Ability' },
-    { id: 'cat_gk', name: 'General Awareness' }
-  ]);
 
-  const [availableSubtopics, setAvailableSubtopics] = useState([
-    { id: 'sub_app', name: 'Approximation & Simplification', category: 'Numerical Ability' },
-    { id: 'sub_di', name: 'Data Interpretation (DI)', category: 'Numerical Ability' },
-    { id: 'sub_ser', name: 'Number Series', category: 'Numerical Ability' },
-    { id: 'sub_cloze', name: 'Cloze Test', category: 'English Language' },
-    { id: 'sub_err', name: 'Error Detection', category: 'English Language' },
-    { id: 'sub_rc', name: 'Reading Comprehension', category: 'English Language' },
-    { id: 'sub_puz', name: 'Seating Arrangement & Puzzles', category: 'Reasoning Ability' },
-    { id: 'sub_syl', name: 'Syllogism', category: 'Reasoning Ability' }
-  ]);
+  const [availableSubtopics, setAvailableSubtopics] = useState(INITIAL_SUBTOPICS);
 
   // 3-Tier Tree Structure
   const [examTree, setExamTree] = useState([]);
@@ -55,18 +80,21 @@ export default function AdminCurriculumBuilder() {
     const targetVal = Math.max(0, Math.min(100, Number(newPercentage)));
     const updatedWeights = { ...subWeights, [changedSubId]: targetVal };
 
-    const otherSubIds = categorySubtopics.map(s => s.id).filter(sId => sId !== changedSubId);
+    const otherSubIds = categorySubtopics.map((s) => s.id).filter((sId) => sId !== changedSubId);
 
     if (targetVal === 100) {
-      otherSubIds.forEach(sId => {
+      otherSubIds.forEach((sId) => {
         updatedWeights[sId] = 0;
       });
     } else if (otherSubIds.length > 0) {
       const remainingPool = 100 - targetVal;
       const defaultShare = remainingPool / otherSubIds.length;
-      const currentOtherSum = otherSubIds.reduce((sum, sId) => sum + (subWeights[sId] !== undefined ? subWeights[sId] : defaultShare), 0);
+      const currentOtherSum = otherSubIds.reduce(
+        (sum, sId) => sum + (subWeights[sId] !== undefined ? subWeights[sId] : defaultShare),
+        0
+      );
 
-      otherSubIds.forEach(sId => {
+      otherSubIds.forEach((sId) => {
         const oldVal = subWeights[sId] !== undefined ? subWeights[sId] : defaultShare;
         if (currentOtherSum > 0) {
           updatedWeights[sId] = Number(((oldVal / currentOtherSum) * remainingPool).toFixed(1));
@@ -85,79 +113,80 @@ export default function AdminCurriculumBuilder() {
     setSubWeights(updatedWeights);
   };
 
-  // Fetch initial data from Supabase
-  const fetchBlueprintData = async () => {
-    setLoading(true);
+  const loadBlueprintData = useCallback(async (currentExamId) => {
     try {
-      const { data: examsData } = await supabase.from('exams').select('*');
-      const { data: sectionsData } = await supabase.from('exam_sections').select('*');
-      const { data: subtopicsData } = await supabase.from('subtopics').select('*');
+      const [{ data: examsData, error: exErr }, { data: sectionsData, error: secErr }, { data: subtopicsData, error: subErr }] =
+        await Promise.all([
+          supabase.from('exams').select('*'),
+          supabase.from('exam_sections').select('*'),
+          supabase.from('subtopics').select('*')
+        ]);
 
+      if (exErr) console.error('Error loading exams:', exErr);
+      if (secErr) console.error('Error loading sections:', secErr);
+      if (subErr) console.error('Error loading subtopics:', subErr);
+
+      let resolvedExamId = currentExamId;
       if (examsData && examsData.length > 0) {
         setExams(examsData);
-        if (!selectedExamId) {
-          setSelectedExamId(examsData[0].exam_id || examsData[0].id);
+        const currentExists = examsData.some((e) => String(e.exam_id || e.id) === String(currentExamId));
+        if (!currentExamId || !currentExists) {
+          resolvedExamId = examsData[0].exam_id || examsData[0].id;
+          setSelectedExamId(resolvedExamId);
         }
       } else {
         const defaultExam = { exam_id: 'E0001', exam_name: 'SBI Clerical Prelims', duration_minutes: 60 };
         setExams([defaultExam]);
-        setSelectedExamId('E0001');
+        if (!currentExamId) {
+          resolvedExamId = 'E0001';
+          setSelectedExamId('E0001');
+        }
       }
 
-      if (sectionsData) {
-        const map = {};
-        sectionsData.forEach(sec => {
-          const eId = sec.exam_id;
-          if (!map[eId]) map[eId] = [];
-          map[eId].push(sec);
-        });
-        setSectionsMap(map);
-      }
+      const map = {};
+      (sectionsData || []).forEach((sec) => {
+        const eId = sec.exam_id;
+        if (!eId) return;
+        if (!map[eId]) map[eId] = [];
+        map[eId].push(sec);
+      });
+      setSectionsMap(map);
 
+      let nextSubs = INITIAL_SUBTOPICS;
       if (subtopicsData && subtopicsData.length > 0) {
-        const dbSubs = subtopicsData.map(s => ({
+        nextSubs = subtopicsData.map((s) => ({
           id: s.subtopic_id || s.id,
           name: s.subtopic_name || s.name,
           category: s.category || 'Numerical Ability',
-          section_id: s.section_id
+          section_id: s.section_id || null
         }));
-        setAvailableSubtopics(dbSubs);
+        setAvailableSubtopics(nextSubs);
       }
+
+      setExamTree(buildExamTree(resolvedExamId, map, nextSubs));
     } catch (err) {
       console.error('Error loading blueprints:', err);
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  const fetchBlueprintData = async () => {
+    setLoading(true);
+    await loadBlueprintData(selectedExamId);
   };
 
   useEffect(() => {
-    fetchBlueprintData();
-  }, []);
-
-  // Sync 3-tier tree whenever selected exam changes
-  useEffect(() => {
-    if (!selectedExamId) return;
-    const examSections = sectionsMap[selectedExamId] || [];
-    
-    const tree = examSections.map(sec => {
-      const secId = sec.section_id || sec.id;
-      const secName = (sec.section_name || '').toLowerCase();
-      
-      const matchedSubs = availableSubtopics.filter(sub => {
-        const subCat = (sub.category || '').toLowerCase();
-        return sub.section_id === secId || subCat.includes(secName.split(' ')[0]);
-      });
-
-      return {
-        name: sec.section_name,
-        section_id: secId,
-        no_of_questions: sec.no_of_questions !== undefined ? sec.no_of_questions : 20,
-        subtopics: matchedSubs.map(s => ({ id: s.id, name: s.name }))
-      };
-    });
-
-    setExamTree(tree);
-  }, [selectedExamId, sectionsMap, availableSubtopics]);
+    let active = true;
+    (async () => {
+      if (active) {
+        await loadBlueprintData('');
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadBlueprintData]);
 
   // Drag & Drop Handlers
   const handleDragStart = (e, item, type) => {
@@ -169,8 +198,8 @@ export default function AdminCurriculumBuilder() {
     if (!draggedItem || draggedItem.type !== 'category') return;
 
     const category = draggedItem.item;
-    if (!examTree.some(c => c.name.toLowerCase() === category.name.toLowerCase())) {
-      setExamTree([...examTree, { name: category.name, no_of_questions: 20, subtopics: [] }]);
+    if (!examTree.some((c) => c.name.toLowerCase() === category.name.toLowerCase())) {
+      setExamTree((prev) => [...prev, { name: category.name, no_of_questions: 20, subtopics: [] }]);
     }
     setDraggedItem(null);
   };
@@ -180,38 +209,46 @@ export default function AdminCurriculumBuilder() {
     if (!draggedItem || draggedItem.type !== 'subtopic') return;
 
     const subtopic = draggedItem.item;
-    const targetCat = examTree.find(c => c.name.toLowerCase() === categoryName.toLowerCase());
-
-    if (targetCat) {
-      if (!targetCat.subtopics.some(s => s.id === subtopic.id)) {
-        targetCat.subtopics.push({ id: subtopic.id, name: subtopic.name });
-        setExamTree([...examTree]);
-      }
-    }
+    setExamTree((prev) =>
+      prev.map((c) => {
+        if (c.name.toLowerCase() !== categoryName.toLowerCase()) return c;
+        if (c.subtopics.some((s) => s.id === subtopic.id)) return c;
+        return {
+          ...c,
+          subtopics: [...c.subtopics, { id: subtopic.id, name: subtopic.name }]
+        };
+      })
+    );
     setDraggedItem(null);
   };
 
   const allowDrop = (e) => e.preventDefault();
 
   const removeItem = (catIndex, subIndex = null) => {
-    if (subIndex !== null) {
-      examTree[catIndex].subtopics.splice(subIndex, 1);
-      setExamTree([...examTree]);
-    } else {
-      examTree.splice(catIndex, 1);
-      setExamTree([...examTree]);
-    }
+    setExamTree((prev) => {
+      if (subIndex !== null) {
+        return prev.map((c, idx) =>
+          idx === catIndex ? { ...c, subtopics: c.subtopics.filter((_, sIdx) => sIdx !== subIndex) } : c
+        );
+      }
+      return prev.filter((_, idx) => idx !== catIndex);
+    });
   };
 
   // Save 3-tier hierarchy to Supabase using dynamic question counts
-  const handleSaveBlueprint = async () => {
+const handleSaveBlueprint = async () => {
+    if (!selectedExamId) return;
     setLoading(true);
     try {
-      await supabase.from('exam_sections').delete().eq('exam_id', selectedExamId);
+      const existingSections = sectionsMap[selectedExamId] || [];
+      const existingIds = existingSections.map((s) => s.section_id || s.id).filter(Boolean);
+
+      const keptSectionIds = [];
 
       for (const cat of examTree) {
         const secId = cat.section_id || `${selectedExamId}_${Math.random().toString(36).substring(2, 7)}`;
         const qCount = Number(cat.no_of_questions) || 20;
+        keptSectionIds.push(secId);
 
         const { error: secErr } = await supabase.from('exam_sections').upsert([
           {
@@ -223,20 +260,37 @@ export default function AdminCurriculumBuilder() {
             duration_minutes: 20,
             section_duration_minutes: 20
           }
-        ]);
+        ], { onConflict: 'section_id' });
         if (secErr) throw secErr;
 
         if (cat.subtopics && cat.subtopics.length > 0) {
-          const subIds = cat.subtopics.map(s => s.id);
-          await supabase
+          const subIds = cat.subtopics.map((s) => s.id);
+          const { error: subUpdateErr } = await supabase
             .from('subtopics')
             .update({ section_id: secId, category: cat.name })
             .in('subtopic_id', subIds);
+          if (subUpdateErr) throw subUpdateErr;
         }
       }
 
+      // Only remove sections that were explicitly deleted from the canvas
+      const removedSectionIds = existingIds.filter((id) => !keptSectionIds.includes(id));
+      if (removedSectionIds.length > 0) {
+        // Safely unlink subtopics before deleting removed sections
+        await supabase
+          .from('subtopics')
+          .update({ section_id: null })
+          .in('section_id', removedSectionIds);
+
+        const { error: delErr } = await supabase
+          .from('exam_sections')
+          .delete()
+          .in('section_id', removedSectionIds);
+        if (delErr) throw delErr;
+      }
+
       alert('3-tier exam blueprint and organogram successfully synchronized!');
-      fetchBlueprintData();
+      await fetchBlueprintData();
     } catch (err) {
       console.error(err);
       alert('Error saving structure: ' + err.message);
@@ -253,7 +307,7 @@ export default function AdminCurriculumBuilder() {
     setEditSections(JSON.parse(JSON.stringify(examSecs)));
   };
 
-  const handleSaveEdit = async (e) => {
+ const handleSaveEdit = async (e) => {
     e.preventDefault();
     if (!editingExam) return;
 
@@ -261,15 +315,19 @@ export default function AdminCurriculumBuilder() {
     setLoading(true);
 
     try {
-      await supabase.from('exams').update({
-        exam_name: editExamName,
-        duration_minutes: Number(editDuration)
-      }).eq('exam_id', examId);
+      const { error: examErr } = await supabase
+        .from('exams')
+        .update({
+          exam_name: editExamName,
+          duration_minutes: Number(editDuration)
+        })
+        .eq('exam_id', examId);
+      if (examErr) throw examErr;
 
-      // Delete old sections and re-insert to handle added/removed categories cleanly[cite: 15]
-      await supabase.from('exam_sections').delete().eq('exam_id', examId);
+      const existingSections = sectionsMap[examId] || [];
+      const existingIds = existingSections.map((s) => s.section_id || s.id).filter(Boolean);
 
-      const sectionsToInsert = editSections.map(sec => ({
+      const sectionsToUpsert = editSections.map((sec) => ({
         exam_id: examId,
         section_id: sec.section_id || `SEC_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         section_name: sec.section_name,
@@ -279,12 +337,32 @@ export default function AdminCurriculumBuilder() {
         section_duration_minutes: Number(sec.duration_minutes || sec.section_duration_minutes || 20)
       }));
 
-      const { error: secInsertErr } = await supabase.from('exam_sections').insert(sectionsToInsert);
-      if (secInsertErr) throw secInsertErr;
+      const keptIds = sectionsToUpsert.map((s) => s.section_id);
+
+      if (sectionsToUpsert.length > 0) {
+        const { error: upsertErr } = await supabase
+          .from('exam_sections')
+          .upsert(sectionsToUpsert, { onConflict: 'section_id' });
+        if (upsertErr) throw upsertErr;
+      }
+
+      const removedIds = existingIds.filter((id) => !keptIds.includes(id));
+      if (removedIds.length > 0) {
+        await supabase
+          .from('subtopics')
+          .update({ section_id: null })
+          .in('section_id', removedIds);
+
+        const { error: delErr } = await supabase
+          .from('exam_sections')
+          .delete()
+          .in('section_id', removedIds);
+        if (delErr) throw delErr;
+      }
 
       alert(`Updated blueprint for "${editExamName}"!`);
       setEditingExam(null);
-      fetchBlueprintData();
+      await fetchBlueprintData();
     } catch (err) {
       alert('Failed to update: ' + err.message);
     } finally {
@@ -293,13 +371,15 @@ export default function AdminCurriculumBuilder() {
   };
 
   const handleDeleteExam = async (examId) => {
-    if (!window.confirm("Cancel and delete this exam blueprint?")) return;
+    if (!window.confirm('Cancel and delete this exam blueprint?')) return;
     setLoading(true);
     try {
-      await supabase.from('exam_sections').delete().eq('exam_id', examId);
-      await supabase.from('exams').delete().eq('exam_id', examId);
+      const { error: delSecErr } = await supabase.from('exam_sections').delete().eq('exam_id', examId);
+      if (delSecErr) throw delSecErr;
+      const { error: delExErr } = await supabase.from('exams').delete().eq('exam_id', examId);
+      if (delExErr) throw delExErr;
       alert('Exam blueprint deleted.');
-      fetchBlueprintData();
+      await fetchBlueprintData();
     } catch (err) {
       alert('Delete failed: ' + err.message);
     } finally {
@@ -307,11 +387,10 @@ export default function AdminCurriculumBuilder() {
     }
   };
 
-  const selectedExamObj = exams.find(ex => String(ex.exam_id || ex.id) === String(selectedExamId));
+  const selectedExamObj = exams.find((ex) => String(ex.exam_id || ex.id) === String(selectedExamId));
 
   return (
     <div className="flex-1 bg-[oklch(0.16_0.03_265)] text-[oklch(0.96_0.012_265)] p-6 sm:p-10 font-sans flex flex-col gap-8 overflow-y-auto">
-      
       {/* Top Header & Tab Switcher */}
       <div className="flex flex-wrap justify-between items-center bg-[oklch(0.23_0.045_265)] border border-white/10 p-6 rounded-3xl shadow-xl gap-4">
         <div>
@@ -356,9 +435,13 @@ export default function AdminCurriculumBuilder() {
               <select
                 className="bg-[oklch(0.16_0.03_265)] border border-white/10 rounded-xl px-4 py-2 text-white font-bold focus:outline-none focus:border-[oklch(0.94_0.21_118)] cursor-pointer"
                 value={selectedExamId}
-                onChange={(e) => setSelectedExamId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedExamId(nextId);
+                  setExamTree(buildExamTree(nextId, sectionsMap, availableSubtopics));
+                }}
               >
-                {exams.map(ex => (
+                {exams.map((ex) => (
                   <option key={ex.exam_id || ex.id} value={ex.exam_id || ex.id}>
                     {cleanText(ex.exam_name || ex.name)}
                   </option>
@@ -376,7 +459,6 @@ export default function AdminCurriculumBuilder() {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start font-mono text-xs">
-            
             {/* Left Palette: Drag Source Elements */}
             <div className="lg:col-span-4 bg-[oklch(0.23_0.045_265)] border border-white/10 rounded-3xl p-6 space-y-6 shadow-xl">
               <h3 className="font-bold text-[oklch(0.94_0.21_118)] uppercase tracking-widest border-b border-white/10 pb-3">
@@ -387,7 +469,7 @@ export default function AdminCurriculumBuilder() {
                 <div>
                   <span className="text-[oklch(0.68_0.04_265)] uppercase tracking-wider block mb-2 font-bold">Tier 2: Categories / Subjects</span>
                   <div className="flex flex-wrap gap-2">
-                    {availableCategories.map(cat => (
+                    {AVAILABLE_CATEGORIES.map((cat) => (
                       <div
                         key={cat.id}
                         draggable
@@ -403,7 +485,7 @@ export default function AdminCurriculumBuilder() {
                 <div className="pt-2">
                   <span className="text-[oklch(0.68_0.04_265)] uppercase tracking-wider block mb-2 font-bold">Tier 3: Subtopics</span>
                   <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                    {availableSubtopics.map(sub => (
+                    {availableSubtopics.map((sub) => (
                       <div
                         key={sub.id}
                         draggable
@@ -420,7 +502,7 @@ export default function AdminCurriculumBuilder() {
             </div>
 
             {/* Right Canvas: 3-Tier Hierarchy Tree */}
-            <div 
+            <div
               className="lg:col-span-8 bg-[oklch(0.23_0.045_265)] border border-white/10 rounded-3xl p-8 shadow-xl min-h-[500px] flex flex-col items-center relative overflow-x-auto"
               onDragOver={allowDrop}
               onDrop={handleDropOnCanvas}
@@ -467,8 +549,10 @@ export default function AdminCurriculumBuilder() {
                               max="200"
                               value={cat.no_of_questions !== undefined ? cat.no_of_questions : 20}
                               onChange={(e) => {
-                                cat.no_of_questions = Number(e.target.value);
-                                setExamTree([...examTree]);
+                                const val = Number(e.target.value);
+                                setExamTree((prev) =>
+                                  prev.map((item, idx) => (idx === cIdx ? { ...item, no_of_questions: val } : item))
+                                );
                               }}
                               className="w-14 bg-[oklch(0.23_0.045_265)] border border-white/10 rounded-lg px-2 py-1 text-white font-bold text-center"
                             />
@@ -515,10 +599,10 @@ export default function AdminCurriculumBuilder() {
                                 </div>
 
                                 <div className="flex items-center gap-2">
-                                  <input 
-                                    type="range" 
-                                    min="0" 
-                                    max="100" 
+                                  <input
+                                    type="range"
+                                    min="0"
+                                    max="100"
                                     step="1"
                                     value={currentWeight}
                                     onChange={(e) => handleWeightChange(sId, e.target.value, cat.subtopics)}
@@ -535,7 +619,6 @@ export default function AdminCurriculumBuilder() {
                 </div>
               )}
             </div>
-
           </div>
         </>
       )}
@@ -584,13 +667,18 @@ export default function AdminCurriculumBuilder() {
                     </div>
 
                     <div className="space-y-2 pt-2 border-t border-white/10 text-xs">
-                      <span className="text-[10px] text-[oklch(0.68_0.04_265)] uppercase tracking-wider block font-bold">Attached Categories & Subtopics ({examSections.length}):</span>
+                      <span className="text-[10px] text-[oklch(0.68_0.04_265)] uppercase tracking-wider block font-bold">
+                        Attached Categories & Subtopics ({examSections.length}):
+                      </span>
                       <div className="flex flex-wrap gap-1.5">
                         {examSections.length === 0 ? (
                           <span className="text-rose-400 italic text-[11px]">No sections attached</span>
                         ) : (
                           examSections.map((sec, sIdx) => (
-                            <span key={sIdx} className="bg-[oklch(0.16_0.03_265)] border border-white/5 text-[oklch(0.96_0.012_265)] px-2.5 py-1 rounded-lg text-[11px]">
+                            <span
+                              key={sIdx}
+                              className="bg-[oklch(0.16_0.03_265)] border border-white/5 text-[oklch(0.96_0.012_265)] px-2.5 py-1 rounded-lg text-[11px]"
+                            >
                               {cleanText(sec.section_name)} ({sec.no_of_questions || 20} Qs)
                             </span>
                           ))
@@ -629,7 +717,9 @@ export default function AdminCurriculumBuilder() {
                 <span className="text-[10px] text-[oklch(0.94_0.21_118)] uppercase tracking-widest font-bold">Blueprint Editor</span>
                 <h3 className="text-lg font-bold font-sans">{cleanText(editingExam.exam_name || editingExam.name)}</h3>
               </div>
-              <button onClick={() => setEditingExam(null)} className="text-slate-400 hover:text-white text-lg font-bold">✕</button>
+              <button onClick={() => setEditingExam(null)} className="text-slate-400 hover:text-white text-lg font-bold">
+                ✕
+              </button>
             </div>
 
             <form onSubmit={handleSaveEdit} className="space-y-4 text-xs">
@@ -747,7 +837,6 @@ export default function AdminCurriculumBuilder() {
           </div>
         </div>
       )}
-
     </div>
   );
 }

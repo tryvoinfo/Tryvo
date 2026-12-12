@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../supabaseClient';
 
 const cleanText = (text) => {
@@ -21,8 +21,7 @@ export default function AdminUserAllocator() {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
 
-  const fetchData = async () => {
-    setLoading(true);
+  const loadAllocationData = useCallback(async () => {
     try {
       // 1. Fetch whitelisted users
       const { data: userData, error: userErr } = await supabase
@@ -32,8 +31,8 @@ export default function AdminUserAllocator() {
 
       if (userErr) throw userErr;
       setUsers(userData || []);
-      if (userData && userData.length > 0 && !selectedUserEmail) {
-        setSelectedUserEmail(userData[0].email);
+      if (userData && userData.length > 0) {
+        setSelectedUserEmail((prev) => prev || userData[0].email);
       }
 
       // 2. Fetch available exam blueprints
@@ -43,8 +42,8 @@ export default function AdminUserAllocator() {
 
       if (examErr) throw examErr;
       setExams(examData || []);
-      if (examData && examData.length > 0 && !selectedExamId) {
-        setSelectedExamId(examData[0].exam_id || examData[0].id);
+      if (examData && examData.length > 0) {
+        setSelectedExamId((prev) => prev || examData[0].exam_id || examData[0].id);
       }
 
       // 3. Fetch current exam allocations
@@ -60,11 +59,24 @@ export default function AdminUserAllocator() {
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  const fetchData = async () => {
+    setLoading(true);
+    await loadAllocationData();
   };
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    let active = true;
+    (async () => {
+      if (active) {
+        await loadAllocationData();
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadAllocationData]);
 
   // 1. Authorize User & Ensure Auth Record Exists with Password
   const handleAddUser = async (e) => {

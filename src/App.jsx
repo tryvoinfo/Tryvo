@@ -93,8 +93,16 @@ function AdminPortalWrapper({ theme }) {
 }
 
 export default function App() {
-  const [user, setUser] = useState(null);
-  const [checkingSession, setCheckingSession] = useState(true);
+  const [user, setUser] = useState(() => {
+    const sessionStr = localStorage.getItem('tryvo_user_session');
+    if (!sessionStr) return null;
+    try {
+      return JSON.parse(sessionStr);
+    } catch {
+      localStorage.removeItem('tryvo_user_session');
+      return null;
+    }
+  });
   const [currentView, setCurrentView] = useState('exam');
   const [examPortalResetKey, setExamPortalResetKey] = useState(0);
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
@@ -108,18 +116,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
 
-  // Check local session on load
-  useEffect(() => {
-    const sessionStr = localStorage.getItem('tryvo_user_session');
-    if (sessionStr) {
-      try {
-        setUser(JSON.parse(sessionStr));
-      } catch (e) {
-        localStorage.removeItem('tryvo_user_session');
-      }
-    }
-    setCheckingSession(false);
-  }, []);
+  // Track logged access per user session
 
   useEffect(() => {
     if (!user) return;
@@ -204,7 +201,7 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         const ADMIN_EMAILS = ['tryvo.info@gmail.com'];
-        if (user && ADMIN_EMAILS.includes(user.email.toLowerCase())) {
+        if (user?.email && ADMIN_EMAILS.includes(user.email.toLowerCase())) {
           setCurrentView((prev) => (prev === 'admin' ? 'exam' : 'admin'));
         }
       }
@@ -212,14 +209,6 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [user]);
-
-  if (checkingSession) {
-    return (
-      <div className={`min-h-screen flex items-center justify-center font-mono text-xs ${t.bg}`}>
-        LOADING TRYVO...
-      </div>
-    );
-  }
 
   if (!user) {
     return (
@@ -429,6 +418,7 @@ export default function App() {
       <ChangePasswordModal
         isOpen={isPasswordModalOpen}
         onClose={() => setIsPasswordModalOpen(false)}
+        user={user}
       />
     </div>
   );

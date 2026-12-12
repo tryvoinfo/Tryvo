@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../supabaseClient';
 
 const cleanText = (text) => {
@@ -19,20 +19,28 @@ export default function AdminStudyMaterialUploader({ theme = 'dark' }) {
   const isDark = theme === 'dark';
   const isMono = theme === 'light-mono';
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     const { data: examData } = await supabase.from('exams').select('*');
     if (examData && examData.length > 0) {
       setExams(examData);
-      setSelectedExamId(examData[0].exam_id || examData[0].id);
+      setSelectedExamId((prev) => prev || examData[0].exam_id || examData[0].id);
     }
 
     const { data: matData } = await supabase.from('study_materials').select('*').order('created_at', { ascending: false });
     setExistingMaterials(matData || []);
-  };
+  }, []);
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    let active = true;
+    (async () => {
+      if (active) {
+        await fetchData();
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [fetchData]);
 
   const handleFileChange = (e) => {
     const uploaded = e.target.files[0];
@@ -112,6 +120,19 @@ export default function AdminStudyMaterialUploader({ theme = 'dark' }) {
         .eq('material_id', materialId);
 
       if (error) throw error;
+
+      // Also remove file from storage bucket if path can be extracted
+      if (fileUrl) {
+        const marker = '/study_materials/';
+        const idx = fileUrl.indexOf(marker);
+        if (idx !== -1) {
+          const storagePath = decodeURIComponent(fileUrl.slice(idx + marker.length).split('?')[0]);
+          if (storagePath) {
+            const { error: storageErr } = await supabase.storage.from('study_materials').remove([storagePath]);
+            if (storageErr) console.warn('Storage cleanup warning:', storageErr.message);
+          }
+        }
+      }
 
       setMessage('🗑️ Study material deleted successfully.');
       fetchData();
